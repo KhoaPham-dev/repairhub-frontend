@@ -539,6 +539,77 @@ describe('OrderDetailPage', () => {
       expect(screen.queryByText(/Vui lòng tải ảnh/)).not.toBeInTheDocument();
     });
 
+    describe('DA_GIAO quotation requirement', () => {
+      const HINT = 'Vui lòng nhập báo giá trước khi chuyển sang trạng thái Đã giao';
+      const quotationInput = () => screen.getByPlaceholderText('Nhập báo giá (VNĐ)');
+
+      it('shows hint and disables Save when DA_GIAO is selected with no quotation', async () => {
+        mockGet.mockResolvedValue({ data: { ...MOCK_ORDER, quotation: 0 } });
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('DA_GIAO');
+        expect(screen.getByText(HINT)).toBeInTheDocument();
+        expect(screen.getByText('Lưu thay đổi')).toBeDisabled();
+      });
+
+      it('enables Save once a quotation is entered in the same save, and PATCHes before PUT', async () => {
+        mockGet.mockResolvedValue({ data: { ...MOCK_ORDER, quotation: 0 } });
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('DA_GIAO');
+        fireEvent.change(quotationInput(), { target: { value: '300' } });
+        expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+        const saveBtn = screen.getByText('Lưu thay đổi');
+        expect(saveBtn).not.toBeDisabled();
+        await act(async () => { fireEvent.click(saveBtn); });
+        await waitFor(() => {
+          expect(mockPatch).toHaveBeenCalledWith('/orders/order-123', expect.objectContaining({ quotation: 300000 }));
+          expect(mockPut).toHaveBeenCalledWith('/orders/order-123/status', expect.objectContaining({ status: 'DA_GIAO' }));
+        });
+      });
+
+      it('disables Save again if the existing quotation is cleared', async () => {
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('DA_GIAO');
+        expect(screen.getByText('Lưu thay đổi')).not.toBeDisabled();
+        fireEvent.change(quotationInput(), { target: { value: '' } });
+        expect(screen.getByText(HINT)).toBeInTheDocument();
+        expect(screen.getByText('Lưu thay đổi')).toBeDisabled();
+      });
+
+      it('enables Save when the order already has a quotation', async () => {
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('DA_GIAO');
+        expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+        expect(screen.getByText('Lưu thay đổi')).not.toBeDisabled();
+      });
+
+      it('exempts BAO_HANH orders with zero quotation', async () => {
+        mockGet.mockResolvedValue({ data: { ...MOCK_ORDER, product_type: 'BAO_HANH', quotation: 0 } });
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('DA_GIAO');
+        expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+        const saveBtn = screen.getByText('Lưu thay đổi');
+        expect(saveBtn).not.toBeDisabled();
+        await act(async () => { fireEvent.click(saveBtn); });
+        await waitFor(() => {
+          expect(mockPut).toHaveBeenCalledWith('/orders/order-123/status', expect.objectContaining({ status: 'DA_GIAO' }));
+        });
+      });
+
+      it('does not affect other statuses when quotation is zero', async () => {
+        mockGet.mockResolvedValue({ data: { ...MOCK_ORDER, quotation: 0 } });
+        render(<OrderDetailPage />);
+        await waitFor(() => screen.getByText('Lưu thay đổi'));
+        selectStatus('TRA_HANG');
+        expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+        expect(screen.getByText('Lưu thay đổi')).not.toBeDisabled();
+      });
+    });
+
     it('TRA_HANG requires neither notes nor a photo', async () => {
       render(<OrderDetailPage />);
       await waitFor(() => screen.getByText('Lưu thay đổi'));

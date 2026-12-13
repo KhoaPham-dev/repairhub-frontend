@@ -54,10 +54,12 @@ const STATUS_LABELS: Record<string, string> = {
 const UPDATABLE_STATUSES = Object.keys(STATUS_LABELS).filter((s) => s !== 'DANG_BAO_HANH');
 const TERMINAL = ['DA_GIAO', 'HUY_TRA_MAY'];
 
+const QUOTATION_REQUIRED_MESSAGE = 'Vui lòng nhập báo giá trước khi chuyển sang trạng thái Đã giao';
+
 // Statuses that require both a non-blank note and at least one fresh
 // COMPLETION image before the status change is accepted (mirrors the BE
-// checks in PUT /orders/:id/status). DA_GIAO requires nothing; TRA_HANG
-// does not require evidence either.
+// checks in PUT /orders/:id/status). DA_GIAO needs no evidence but requires
+// a quotation (non-warranty orders only); TRA_HANG needs neither.
 const EVIDENCE_REQUIRED_STATUSES = ['SUA_XONG', 'HUY_TRA_MAY'];
 
 const WARRANTY_MONTHS_OPTIONS = [
@@ -150,6 +152,12 @@ export default function OrderDetailPage() {
   async function doUpdate() {
     setUpdating(true); setError(''); setSuccess('');
     try {
+      // DA_GIAO requires a quotation unless the order is a warranty order.
+      // The quotation PATCH runs before the status PUT, so a price entered in
+      // this same save counts.
+      if (newStatus === 'DA_GIAO' && order && order.product_type !== 'BAO_HANH' && !(parseMoney(quotation) > 0)) {
+        throw new Error(QUOTATION_REQUIRED_MESSAGE);
+      }
       // RH: SUA_XONG / HUY_TRA_MAY require a non-blank note and at least one
       // fresh COMPLETION image — mirrors the BE checks in
       // PUT /orders/:id/status. Guard here (in addition to disabling the
@@ -239,6 +247,9 @@ export default function OrderDetailPage() {
   const orderHasFreshImage = hasFreshCompletionImage(order);
   const notesRequirementUnmet = evidenceRequired && notes.trim() === '';
   const imageRequirementUnmet = evidenceRequired && newImages.length === 0 && !orderHasFreshImage;
+  // DA_GIAO needs a quotation (warranty orders exempt); same-save input counts.
+  const quotationRequirementUnmet =
+    newStatus === 'DA_GIAO' && order.product_type !== 'BAO_HANH' && !(parseMoney(quotation) > 0);
 
   return (
     <AuthGuard>
@@ -379,6 +390,11 @@ export default function OrderDetailPage() {
                     </select>
                     <ChevronDown size={16} className="absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none text-text-muted" />
                   </div>
+                  {quotationRequirementUnmet && (
+                    <p className="text-xs text-red-400">
+                      {QUOTATION_REQUIRED_MESSAGE}
+                    </p>
+                  )}
                   {evidenceRequired && (
                     <p className="text-xs text-red-400">
                       Bắt buộc tải lên ít nhất 1 ảnh hoặc video và nhập ghi chú khi chuyển sang trạng thái này
@@ -462,7 +478,7 @@ export default function OrderDetailPage() {
               {/* Action */}
               {error && <p className="text-red-500 text-sm text-center">{error}</p>}
               {success && <p className="text-green-400 text-sm text-center">{success}</p>}
-              <button onClick={handleUpdate} disabled={updating || !hasChanges || notesRequirementUnmet || imageRequirementUnmet}
+              <button onClick={handleUpdate} disabled={updating || !hasChanges || notesRequirementUnmet || imageRequirementUnmet || quotationRequirementUnmet}
                 className="w-full bg-accent text-[#0B0B0B] py-4 rounded-full font-semibold text-base disabled:bg-surface disabled:text-text-muted">
                 {updating ? 'Đang cập nhật...' : 'Lưu thay đổi'}
               </button>
