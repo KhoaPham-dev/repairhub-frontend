@@ -9,6 +9,7 @@ import SegmentedControl from '@/components/SegmentedControl';
 import PendingMediaGrid from '@/components/PendingMediaGrid';
 import { api } from '@/lib/api';
 import { MEDIA_ACCEPT, MAX_FILES_BULK_ORDER, MAX_FILES_WARRANTY_CLAIM, pickValidMediaFiles } from '@/lib/media';
+import { clearOrdersScrollState } from '@/lib/ordersScroll';
 
 interface Customer { id: string; phone: string; name: string; address: string; type: string; notes: string }
 interface Branch { id: string; name: string }
@@ -183,6 +184,7 @@ export default function NewOrderPage() {
         body: fd,
       });
       if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error((b as { error?: string })?.error || 'Có lỗi xảy ra'); }
+      clearOrdersScrollState();
       router.push('/orders');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Có lỗi xảy ra');
@@ -231,6 +233,7 @@ export default function NewOrderPage() {
       });
       if (!r.ok) { const b = await r.json().catch(() => ({})); throw new Error((b as { error?: string })?.error || 'Tạo đơn thất bại'); }
 
+      clearOrdersScrollState();
       router.push('/orders');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Có lỗi xảy ra');

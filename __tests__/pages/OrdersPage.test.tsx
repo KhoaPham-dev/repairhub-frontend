@@ -1,5 +1,5 @@
 import React from 'react';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 
 // Mock IntersectionObserver (used by useInfiniteScroll)
 class MockIntersectionObserver {
@@ -50,6 +50,7 @@ jest.mock('@/components/PageHeader', () => ({
 }));
 
 import OrdersPage from '@/app/orders/page';
+import { clearOrdersScrollState } from '@/lib/ordersScroll';
 
 const MOCK_ORDERS = [
   {
@@ -96,6 +97,12 @@ beforeEach(() => {
   mockSearchParams.delete('sort');
   // Ensure sessionStorage is clean so scroll-restore logic doesn't leak between tests
   sessionStorage.clear();
+  clearOrdersScrollState();
+});
+
+afterEach(() => {
+  // Remove any fake <main> scroller a test (or a failed test) left behind.
+  document.querySelectorAll('main').forEach((m) => m.remove());
 });
 
 describe('OrdersPage', () => {
@@ -252,10 +259,9 @@ describe('OrdersPage', () => {
 
     // The snapshot key for empty search params is 'orders-scroll:'
     // MOCK_ORDERS (3 items < pageSize 20) means loadedPages = 1 after the initial load.
-    expect(setItemSpy).toHaveBeenCalledWith(
-      'orders-scroll:',
-      JSON.stringify({ scrollTop: 250, pages: 1 }),
-    );
+    const call = setItemSpy.mock.calls.find((c) => c[0] === 'orders-scroll:');
+    expect(call).toBeDefined();
+    expect(JSON.parse(call![1] as string)).toMatchObject({ scrollTop: 250, pages: 1 });
 
     document.body.removeChild(mainEl);
     setItemSpy.mockRestore();
@@ -334,6 +340,184 @@ describe('OrdersPage', () => {
 
     // Snapshot should be removed from sessionStorage after restore.
     expect(sessionStorage.getItem(snapshotKey)).toBeNull();
+
+    document.body.removeChild(mainEl);
+  });
+  // ---------------------------------------------------------------------------
+  // RH-168 — intermittent scroll-restore failures
+  // ---------------------------------------------------------------------------
+
+  const makeOrders = (prefix: string, n = 20) =>
+    Array.from({ length: n }, (_, i) => ({
+      id: `${prefix}-${i}`,
+      order_code: `RH-${prefix}-${i}`,
+      customer_name: `Customer ${prefix} ${i}`,
+      customer_phone: '0901234567',
+      device_name: 'Device',
+      status: 'TIEP_NHAN',
+      priority: null,
+      created_at: '2024-01-01T00:00:00Z',
+      branch_name: 'Branch 1',
+    }));
+
+  function installMain(initial = 0) {
+    const mainEl = document.createElement('main');
+    const state = { top: initial };
+    Object.defineProperty(mainEl, 'scrollTop', {
+      get: () => state.top,
+      set: (v: number) => { state.top = v; },
+      configurable: true,
+    });
+    document.body.appendChild(mainEl);
+    return { mainEl, state };
+  }
+
+  it('RH-168 cause 1: tapping a card while the next page is loading still saves a snapshot with the settled page count', async () => {
+    const { mainEl } = installMain(640);
+    mockGet
+      .mockResolvedValueOnce({ data: makeOrders('a') })
+      .mockReturnValueOnce(new Promise(() => { /* page 2 never settles */ }));
+
+    render(<OrdersPage />);
+    await waitFor(() => screen.getByText('Customer a 0 · 0901234567'));
+
+    // Trigger the infinite-scroll sentinel -> page 2 starts loading.
+    const ioMock = window.IntersectionObserver as unknown as jest.Mock;
+    const cb = ioMock.mock.calls[ioMock.mock.calls.length - 1][0];
+    act(() => { cb([{ isIntersecting: true }]); });
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(2));
+
+    fireEvent.click(screen.getByText('RH-a-3').closest('[data-testid="order-card"]')!);
+
+    const raw = sessionStorage.getItem('orders-scroll:');
+    expect(raw).not.toBeNull();
+    const snap = JSON.parse(raw!);
+    expect(snap.scrollTop).toBe(640);
+    expect(snap.pages).toBe(1); // only 1 page has actually settled
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168 cause 2: restore intent survives stop() so a second mounted instance still restores', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+
+    const first = render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320));
+
+    // User touches the screen -> the first instance's re-assert loop stops.
+    act(() => { window.dispatchEvent(new Event('touchstart')); });
+    first.unmount();
+
+    // framer-motion remount burst: the surviving instance mounts afterwards.
+    state.top = 0;
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320));
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168 cause 4: re-asserts the target beyond 500ms when the router resets scroll late', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320));
+
+    await new Promise((r) => setTimeout(r, 700));
+    state.top = 0; // late native scroll reset
+    await waitFor(() => expect(state.top).toBe(320), { timeout: 1000 });
+
+    document.body.removeChild(mainEl);
+  });
+  it('RH-168 cause 3: a failed refetch on restore is retried and the position is still restored', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+    mockGet.mockReset();
+    mockGet
+      .mockRejectedValueOnce(new Error('network'))
+      .mockResolvedValue({ data: MOCK_ORDERS });
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320), { timeout: 3000 });
+    expect(mockGet).toHaveBeenCalledTimes(2);
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168: a successful empty page during a pending restore is not retried', async () => {
+    const { mainEl } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+    mockGet.mockReset();
+    mockGet.mockResolvedValue({ data: [] });
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(1));
+    // Longer than both retry delays (2 × 300ms): no further requests.
+    await new Promise((r) => setTimeout(r, 800));
+    expect(mockGet).toHaveBeenCalledTimes(1);
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168: a pointerdown (e.g. scrollbar drag) stops the re-assert loop', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320));
+
+    act(() => { window.dispatchEvent(new Event('pointerdown')); });
+    state.top = 100; // user drags the scrollbar
+    await new Promise((r) => setTimeout(r, 300));
+    expect(state.top).toBe(100);
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168 cause 3: when the list shrank, restores relative to a surviving anchor card instead of clamping', async () => {
+    const { mainEl, state } = installMain(0);
+    // Tapped card (order-gone) left the list; order-2 was 100px below the top.
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({
+      scrollTop: 9999, pages: 1,
+      anchors: [{ id: 'order-gone', offset: 10 }, { id: 'order-2', offset: 100 }],
+    }));
+    const rectSpy = jest.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const top = this.getAttribute('data-order-id') === 'order-2' ? 500 : 0;
+      return { top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+    });
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(400)); // 500 - 0 - 100
+
+    rectSpy.mockRestore();
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168 cause 5: a stale snapshot is ignored on a later fresh visit', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({
+      scrollTop: 320, pages: 2, ts: Date.now() - 60 * 60 * 1000,
+    }));
+
+    render(<OrdersPage />);
+    await waitFor(() => screen.getByText('Nguyễn Văn A · 0901234567'));
+    expect(mockGet).toHaveBeenCalledTimes(1);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(state.top).toBe(0);
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168 cause 5: clearOrdersScrollState (non-back navigation) drops snapshot and intent', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+    clearOrdersScrollState();
+
+    render(<OrdersPage />);
+    await waitFor(() => screen.getByText('Nguyễn Văn A · 0901234567'));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(state.top).toBe(0);
 
     document.body.removeChild(mainEl);
   });

@@ -2,6 +2,7 @@
 
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { clearOrdersScrollState } from '@/lib/ordersScroll';
 import { Home, ClipboardList, Users, Settings, Plus } from 'lucide-react';
 
 const LEFT_TABS = [
@@ -29,7 +30,7 @@ export default function BottomNav() {
   const NavItem = ({ href, label, icon: Icon }: { href: string; label: string; icon: React.ElementType }) => {
     const active = isActive(href);
     return (
-      <Link href={href} className="flex flex-col items-center justify-center w-16 space-y-1">
+      <Link href={href} onClick={clearOrdersScrollState} className="flex flex-col items-center justify-center w-16 space-y-1">
         <div className={`flex items-center justify-center w-12 h-8 rounded-full transition-colors ${active ? 'bg-accent/10 text-accent' : 'text-text-muted'}`}>
           <Icon size={22} strokeWidth={active ? 2.5 : 2} />
         </div>

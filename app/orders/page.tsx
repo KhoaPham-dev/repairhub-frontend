@@ -8,6 +8,7 @@ import PageHeader from '@/components/PageHeader';
 import Spinner from '@/components/Spinner';
 import { api } from '@/lib/api';
 import { useInfiniteScroll } from '@/hooks/useInfiniteScroll';
+import { takeRestoreIntent, writeSnapshot, type ScrollAnchor } from '@/lib/ordersScroll';
 
 interface Order {
   id: string;
@@ -51,56 +52,11 @@ const FILTERS = [
 ];
 
 const LIMIT = 20;
-
-interface ScrollSnapshot {
-  scrollTop: number;
-  pages: number;
-}
-
-// Module-scoped restore intent. On a back-navigation the orders page does NOT
-// mount once — framer-motion's <AnimatePresence mode="wait"> (in the layout's
-// PageTransition) remounts it ~200ms later, so there are multiple short-lived
-// instances. If each instance read+cleared sessionStorage, the FIRST one would
-// consume the snapshot and die, leaving the surviving instance with nothing to
-// restore. Promoting the snapshot to module scope lets every instance in the
-// remount burst restore from the same intent. sessionStorage is still cleared on
-// first read so a later *fresh* visit to the same URL won't wrongly restore.
-interface RestoreIntent { key: string; scrollTop: number; pages: number; expiresAt: number }
-let restoreIntent: RestoreIntent | null = null;
-// Long enough to cover the remount burst plus a slow multi-page refetch on the
-// surviving instance, short enough that an unrelated later visit won't collide.
-const RESTORE_TTL_MS = 3000;
-
-function takeRestoreIntent(key: string): RestoreIntent | null {
-  const now = Date.now();
-  // A fresh sessionStorage snapshot (just written on a card tap) always wins over
-  // any lingering module intent, so rapid tap→back→tap→back restores the latest.
-  if (typeof window !== 'undefined') {
-    try {
-      const raw = sessionStorage.getItem(key);
-      if (raw) {
-        const snap = JSON.parse(raw) as ScrollSnapshot;
-        // One-shot: consume immediately so a fresh (non-back) visit won't restore.
-        // Note: the TTL and this consume-once solve *different* problems — the TTL
-        // bounds the module-scope fallback across the remount burst; removing the
-        // key here is what prevents a later non-back navigation from restoring.
-        sessionStorage.removeItem(key);
-        // Clamp pages (reject Infinity/NaN/negative; cap at 50) to bound refetches
-        // against a tampered value; validate scrollTop.
-        const pages = Number.isFinite(snap.pages) && snap.pages > 0 ? Math.min(50, Math.floor(snap.pages)) : 1;
-        const scrollTop = Number.isFinite(snap.scrollTop) && snap.scrollTop > 0 ? snap.scrollTop : 0;
-        restoreIntent = { key, scrollTop, pages, expiresAt: now + RESTORE_TTL_MS };
-        return restoreIntent;
-      }
-    } catch {
-      /* ignore malformed snapshot */
-    }
-  }
-  // sessionStorage already consumed (remount burst) — fall back to module intent.
-  if (restoreIntent && restoreIntent.expiresAt <= now) restoreIntent = null; // expired
-  if (restoreIntent && restoreIntent.key === key) return restoreIntent;
-  return null;
-}
+// Retry a failed/empty refetch while a scroll restore is pending (RH-168).
+const RESTORE_FETCH_RETRIES = 2;
+const RESTORE_RETRY_DELAY_MS = 300;
+// Keep re-asserting the target this long (the router's own scroll can land late).
+const REASSERT_WINDOW_MS = 1500;
 
 function OrdersPageInner() {
   const router = useRouter();
@@ -161,12 +117,14 @@ function OrdersPageInner() {
   const restoreScrollTopRef = useRef(0);
   const shouldRestoreRef = useRef(false);
   const restoreAppliedRef = useRef(false);
+  const restoreAnchorsRef = useRef<ScrollAnchor[]>([]);
   if (!intentReadRef.current) {
     intentReadRef.current = true;
     const it = takeRestoreIntent(snapshotKey);
     if (it) {
       initialPageCountRef.current = it.pages;
       restoreScrollTopRef.current = it.scrollTop;
+      restoreAnchorsRef.current = it.anchors;
       shouldRestoreRef.current = true;
     }
   }
@@ -184,11 +142,20 @@ function OrdersPageInner() {
     } else {
       params.set('exclude_status', 'DA_GIAO,HUY_TRA_MAY');
     }
-    const r = await api.get<ApiResponse>(`/orders?${params}`).catch(() => null);
-    return r?.data ?? [];
+    // While a restore is pending, a FAILED response must not silently end the
+    // list: retry a couple of times so the saved intent is not lost. A successful
+    // empty page (end of list, empty search) is a real answer and is not retried.
+    const restorePending = () => shouldRestoreRef.current && !restoreAppliedRef.current;
+    const attempts = restorePending() ? RESTORE_FETCH_RETRIES : 0;
+    for (let attempt = 0; ; attempt++) {
+      const r = await api.get<ApiResponse>(`/orders?${params}`).catch(() => null);
+      if (r && Array.isArray(r.data)) return r.data;
+      if (attempt >= attempts) return [];
+      await new Promise((res) => setTimeout(res, RESTORE_RETRY_DELAY_MS));
+    }
   }, [debouncedSearch, debouncedStatus, debouncedSort]);
 
-  const { items: orders, loading, hasMore, sentinelRef, loadedPages } = useInfiniteScroll<Order>({
+  const { items: orders, loading, hasMore, sentinelRef } = useInfiniteScroll<Order>({
     fetchPage,
     pageSize: LIMIT,
     initialPageCount,
@@ -203,20 +170,36 @@ function OrdersPageInner() {
 
     restoreAppliedRef.current = true;
     const target = restoreScrollTopRef.current;
+    const anchors = restoreAnchorsRef.current;
     const el = document.querySelector('main');
     if (!el) return;
-    el.scrollTop = target;
+
+    // Compute the scrollTop to apply. Prefer an anchor card (the tapped card or a
+    // neighbour that was visible at tap time): if the list changed meanwhile (e.g.
+    // the edited order left it, so it shrank) the saved number would point past
+    // the content and clamp to the bottom. Fall back to the raw number.
+    const resolveTarget = (): number => {
+      for (const a of anchors) {
+        const card = Array.from(document.querySelectorAll<HTMLElement>('[data-order-id]'))
+          .find((c) => c.dataset.orderId === a.id);
+        if (card) {
+          const delta = card.getBoundingClientRect().top - el.getBoundingClientRect().top - a.offset;
+          return Math.max(0, el.scrollTop + delta);
+        }
+      }
+      return target;
+    };
+    el.scrollTop = resolveTarget();
 
     if (typeof window === 'undefined' || typeof requestAnimationFrame === 'undefined') return;
 
     // After a back-navigation Next.js App Router performs its OWN scroll a few
-    // frames later (it scrolls the route's top into view, natively resetting
-    // <main> to 0), which clobbers the assignment above. Re-assert the target
-    // every frame for a short window to win that race. Abort the instant the
-    // user scrolls so we never fight a real gesture. The loop is intentionally
-    // NOT tied to this effect's cleanup: its deps change during the mount burst,
-    // and framer-motion remounts this page ~200ms after back-nav — a cleanup
-    // would kill the loop mid-window. It is self-terminating (bounded window).
+    // frames later, natively resetting <main> to 0. Re-assert the target every
+    // frame for a window (REASSERT_WINDOW_MS) to win that race, aborting the
+    // instant the user gestures. The loop is intentionally NOT tied to this
+    // effect's cleanup (deps change during the mount burst). stop() deliberately
+    // does NOT clear the shared restore intent: a sibling instance in the remount
+    // burst may not have read it yet.
     let aborted = false;
     let rafId = 0;
     const stop = () => {
@@ -225,20 +208,21 @@ function OrdersPageInner() {
       window.removeEventListener('wheel', stop);
       window.removeEventListener('touchstart', stop);
       window.removeEventListener('keydown', stop);
-      restoreIntent = null; // consumed — no further restores for this intent
+      window.removeEventListener('pointerdown', stop);
     };
     window.addEventListener('wheel', stop, { passive: true });
     window.addEventListener('touchstart', stop, { passive: true });
-    window.addEventListener('keydown', stop); // not passive — keydown doesn't affect scroll perf
+    window.addEventListener('keydown', stop);
+    // Scrollbar drags and mouse/pen input emit no wheel/touch event.
+    window.addEventListener('pointerdown', stop, { passive: true });
 
     const startTs = Date.now();
     const startPath = window.location.pathname;
     const reassert = () => {
       if (aborted) return;
-      // Stop if we've navigated away — never scroll a different page.
       if (window.location.pathname !== startPath) { stop(); return; }
-      el.scrollTop = target;
-      if (Date.now() - startTs < 500) {
+      el.scrollTop = resolveTarget();
+      if (Date.now() - startTs < REASSERT_WINDOW_MS) {
         rafId = requestAnimationFrame(reassert);
       } else {
         stop();
@@ -323,22 +307,24 @@ function OrdersPageInner() {
             <div
               key={order.id}
               data-testid="order-card"
+              data-order-id={order.id}
               onClick={() => {
-                // Snapshot scroll position and loaded page count before navigating.
-                // Only when settled: mid-load `loadedPages` is optimistic (the page
-                // index increments before the fetch resolves), so snapshotting while
-                // loading would record one extra page and over-fetch on restore.
-                try {
-                  if (!loading) {
-                    const el = document.querySelector('main');
-                    sessionStorage.setItem(
-                      snapshotKey,
-                      JSON.stringify({ scrollTop: el?.scrollTop ?? 0, pages: loadedPages }),
-                    );
-                  }
-                } catch {
-                  // sessionStorage may be unavailable (private browsing, quota, etc.)
-                }
+                // Always snapshot (even mid-load, otherwise Back loses the position).
+                // Use the count of SETTLED pages: `loadedPages` is optimistic while a
+                // page is in flight, which would over-fetch on restore.
+                const el = document.querySelector('main');
+                const mainTop = el?.getBoundingClientRect().top ?? 0;
+                const cards = Array.from(document.querySelectorAll<HTMLElement>('[data-order-id]'));
+                const idx = cards.findIndex((c) => c.dataset.orderId === order.id);
+                const near = idx < 0 ? [] : [cards[idx], ...[1, -1, 2, -2].map((d) => cards[idx + d]).filter(Boolean)];
+                writeSnapshot(snapshotKey, {
+                  scrollTop: el?.scrollTop ?? 0,
+                  pages: Math.max(1, Math.ceil(orders.length / LIMIT)),
+                  anchors: near.map((c) => ({
+                    id: c.dataset.orderId as string,
+                    offset: c.getBoundingClientRect().top - mainTop,
+                  })),
+                });
                 router.push(`/orders/${order.id}`);
               }}
               className={`bg-surface rounded-2xl p-4 active:bg-surface-alt cursor-pointer transition-colors ${
