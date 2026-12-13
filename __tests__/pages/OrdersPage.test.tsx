@@ -445,6 +445,36 @@ describe('OrdersPage', () => {
     document.body.removeChild(mainEl);
   });
 
+  it('RH-168: a successful empty page during a pending restore is not retried', async () => {
+    const { mainEl } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+    mockGet.mockReset();
+    mockGet.mockResolvedValue({ data: [] });
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(1));
+    // Longer than both retry delays (2 × 300ms): no further requests.
+    await new Promise((r) => setTimeout(r, 800));
+    expect(mockGet).toHaveBeenCalledTimes(1);
+
+    document.body.removeChild(mainEl);
+  });
+
+  it('RH-168: a pointerdown (e.g. scrollbar drag) stops the re-assert loop', async () => {
+    const { mainEl, state } = installMain(0);
+    sessionStorage.setItem('orders-scroll:', JSON.stringify({ scrollTop: 320, pages: 1 }));
+
+    render(<OrdersPage />);
+    await waitFor(() => expect(state.top).toBe(320));
+
+    act(() => { window.dispatchEvent(new Event('pointerdown')); });
+    state.top = 100; // user drags the scrollbar
+    await new Promise((r) => setTimeout(r, 300));
+    expect(state.top).toBe(100);
+
+    document.body.removeChild(mainEl);
+  });
+
   it('RH-168 cause 3: when the list shrank, restores relative to a surviving anchor card instead of clamping', async () => {
     const { mainEl, state } = installMain(0);
     // Tapped card (order-gone) left the list; order-2 was 100px below the top.

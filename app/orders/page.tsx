@@ -142,14 +142,15 @@ function OrdersPageInner() {
     } else {
       params.set('exclude_status', 'DA_GIAO,HUY_TRA_MAY');
     }
-    // While a restore is pending, a failed (or empty first-page) response must not
-    // silently end the list: retry a couple of times so the saved intent is not lost.
+    // While a restore is pending, a FAILED response must not silently end the
+    // list: retry a couple of times so the saved intent is not lost. A successful
+    // empty page (end of list, empty search) is a real answer and is not retried.
     const restorePending = () => shouldRestoreRef.current && !restoreAppliedRef.current;
     const attempts = restorePending() ? RESTORE_FETCH_RETRIES : 0;
     for (let attempt = 0; ; attempt++) {
       const r = await api.get<ApiResponse>(`/orders?${params}`).catch(() => null);
-      const data = r?.data ?? [];
-      if (data.length > 0 || attempt >= attempts) return data;
+      if (r && Array.isArray(r.data)) return r.data;
+      if (attempt >= attempts) return [];
       await new Promise((res) => setTimeout(res, RESTORE_RETRY_DELAY_MS));
     }
   }, [debouncedSearch, debouncedStatus, debouncedSort]);
@@ -207,10 +208,13 @@ function OrdersPageInner() {
       window.removeEventListener('wheel', stop);
       window.removeEventListener('touchstart', stop);
       window.removeEventListener('keydown', stop);
+      window.removeEventListener('pointerdown', stop);
     };
     window.addEventListener('wheel', stop, { passive: true });
     window.addEventListener('touchstart', stop, { passive: true });
     window.addEventListener('keydown', stop);
+    // Scrollbar drags and mouse/pen input emit no wheel/touch event.
+    window.addEventListener('pointerdown', stop, { passive: true });
 
     const startTs = Date.now();
     const startPath = window.location.pathname;
